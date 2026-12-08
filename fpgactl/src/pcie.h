@@ -73,4 +73,19 @@ int runXdma(
     const PcieOptions& options,
     std::optional<unsigned int> requested_mrrs = std::nullopt);
 
+/** Explicit platform-controller selection; no endpoint modules are managed. */
+struct HostControllerOptions {
+    std::string controller;
+    std::string host_driver;
+    std::string endpoint_driver = "xdma";
+    std::uint16_t vendor_id = 0x10ee;
+    std::optional<std::uint16_t> device_id;
+    std::optional<std::string> property_name;
+    std::optional<std::uint32_t> property_value;
+    bool clear_property = false;
+};
+
+/** Inspect/reprobe a selected controller or set an explicit temporary DT property. */
+int runHostController(const std::string& action, const HostControllerOptions& options);
+
 }  // namespace fpgactl

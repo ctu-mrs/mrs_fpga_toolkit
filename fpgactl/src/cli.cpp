@@ -319,6 +319,24 @@ int runCli(int argc, char** argv) {
     xdma_list.add_description("List PCIe endpoints matching the requested identifiers.");
     addPcieArguments(xdma_list, true, true);
     argparse::ArgumentParser xdma_driver("driver", MRS_FPGACTL_VERSION);
+    argparse::ArgumentParser xdma_host("host", MRS_FPGACTL_VERSION);
+    xdma_host.add_description("Explicit platform PCIe controller lifecycle; loaded endpoint modules are unchanged.");
+    xdma_host.add_argument("action").choices("status", "bind", "unbind", "prepare");
+    xdma_host.add_argument("--controller").required().metavar("NAME")
+        .help("explicit platform controller device name");
+    xdma_host.add_argument("--host-driver").required().metavar("NAME")
+        .help("already registered platform host driver");
+    xdma_host.add_argument("--endpoint-driver").metavar("NAME")
+        .help("expected endpoint driver, never loaded or unloaded (default: xdma)");
+    xdma_host.add_argument("--vendor-id").metavar("ID")
+        .help("allowed downstream PCI vendor ID (default: 0x10ee)");
+    xdma_host.add_argument("--device-id").metavar("ID")
+        .help("optional allowed downstream PCI device ID");
+    auto& host_property=xdma_host.add_mutually_exclusive_group(false);
+    host_property.add_argument("--property-u32").metavar("NAME=VALUE")
+        .help("prepare: set one explicit temporary device-tree u32 property");
+    host_property.add_argument("--clear-property").metavar("NAME")
+        .help("prepare: remove only the owned overlay for this property");
     xdma_driver.add_description("Control XDMA binding and PCIe endpoint recovery.");
     addPcieArguments(xdma_driver, false, false);
     auto& driver_action = xdma_driver.add_mutually_exclusive_group(true);
@@ -438,6 +456,7 @@ int runCli(int argc, char** argv) {
     xdma.add_subparser(xdma_show);
     xdma.add_subparser(xdma_list);
     xdma.add_subparser(xdma_driver);
+    xdma.add_subparser(xdma_host);
     xdma.add_subparser(xdma_mrrs);
     xdma.add_subparser(board);
     xdma.add_subparser(qspi);
@@ -487,6 +506,28 @@ int runCli(int argc, char** argv) {
     }
 
     if (program.is_subcommand_used(xdma)) {
+        if (xdma.is_subcommand_used(xdma_host)) {
+            HostControllerOptions options;
+            options.controller=xdma_host.get<std::string>("--controller");
+            options.host_driver=xdma_host.get<std::string>("--host-driver");
+            options.endpoint_driver=optionOr(xdma_host,"--endpoint-driver","xdma");
+            options.vendor_id=static_cast<std::uint16_t>(parseUnsigned(
+                optionOr(xdma_host,"--vendor-id","0x10ee"),"vendor ID",UINT16_MAX));
+            if (const auto device=xdma_host.present<std::string>("--device-id"))
+                options.device_id=static_cast<std::uint16_t>(parseUnsigned(*device,"device ID",UINT16_MAX));
+            if (const auto property=xdma_host.present<std::string>("--property-u32")) {
+                const auto equals=property->find('=');
+                if (equals==std::string::npos || equals==0) throw Error("property must be NAME=VALUE");
+                options.property_name=property->substr(0,equals);
+                options.property_value=static_cast<std::uint32_t>(parseUnsigned(
+                    property->substr(equals+1),"property value",UINT32_MAX));
+            }
+            if (const auto property=xdma_host.present<std::string>("--clear-property")) {
+                options.property_name=*property;
+                options.clear_property=true;
+            }
+            return runHostController(xdma_host.get<std::string>("action"),options);
+        }
         if (xdma.is_subcommand_used(xdma_show)) {
             return runXdma(XdmaAction::show, parsePcieOptions(xdma_show, true, false));
         }

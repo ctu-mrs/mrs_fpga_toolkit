@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 
 # Standalone builds use this default.  Package builds override the cache entry
 # with the version read from the exact mrs-fpga-dev artifact they consume.
-set(MRS_FPGACTL_VERSION "1.0.0" CACHE STRING "fpgactl release version")
+set(MRS_FPGACTL_VERSION "1.0.1" CACHE STRING "fpgactl release version")
 project(
   mrs_fpgactl
   DESCRIPTION "Unified control utility for MRS FPGA devices"

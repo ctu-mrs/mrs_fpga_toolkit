@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -21,6 +22,8 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <unistd.h>
 
 namespace fpgactl {
@@ -705,6 +708,213 @@ int runXdma(
         return 0;
     }
     throw Error("unsupported XDMA action");
+}
+
+// Explicit platform-host lifecycle. Board policy belongs to the caller.
+namespace {
+namespace hfs = std::filesystem;
+
+bool hostDescendant(hfs::path child,const hfs::path& parent) {
+    while (!child.empty() && child!=child.root_path()) {
+        if (child==parent) return true;
+        child=child.parent_path();
+    }
+    return false;
+}
+
+void validateHostName(const std::string& value) {
+    if (value.size()>128 || !std::regex_match(value,std::regex("[A-Za-z0-9][A-Za-z0-9_.:+-]*")))
+        throw Error("invalid platform device or driver name");
+}
+
+std::vector<hfs::path> hostFunctions(const hfs::path& root) {
+    std::vector<hfs::path> result;
+    for (const auto& entry:hfs::directory_iterator(sysfs_pci/"devices")) {
+        if (hostDescendant(hfs::canonical(entry.path()),root) &&
+            readText(entry.path()/"class","").rfind("0x0604",0)!=0)
+            result.push_back(entry.path());
+    }
+    return result;
+}
+
+void validateHostFunctions(const hfs::path& root,const HostControllerOptions& options) {
+    for (const auto& endpoint:hostFunctions(root)) {
+        const auto vendor=readHex(endpoint/"vendor"),device=readHex(endpoint/"device");
+        if (!vendor || *vendor!=options.vendor_id || !device ||
+            (options.device_id && *device!=*options.device_id) ||
+            readText(endpoint/"class","").rfind("0x01",0)==0)
+            throw Error("controller contains a function outside the explicit filters; refusing operation");
+    }
+    for (const auto& entry:hfs::recursive_directory_iterator(root)) {
+        if (entry.path().filename()=="block")
+            throw Error("controller contains a block device; refusing operation");
+    }
+}
+
+void writeHostAttribute(const hfs::path& path,const std::string& value) {
+    const int fd=::open(path.c_str(),O_WRONLY|O_CLOEXEC);
+    if (fd<0) throw Error("cannot open "+path.string()+": "+std::strerror(errno));
+    const auto count=::write(fd,value.data(),value.size());
+    const int saved_errno=errno;
+    ::close(fd);
+    if (count!=static_cast<ssize_t>(value.size()))
+        throw Error("controller operation failed: "+std::string(std::strerror(saved_errno)));
+}
+
+std::optional<std::uint32_t> hostProperty(const hfs::path& root,const std::string& name) {
+    const auto path=root/"of_node"/name;
+    if (!hfs::exists(path)) return std::nullopt;
+    std::array<unsigned char,4> bytes{};
+    std::ifstream input(path,std::ios::binary);
+    if (!input.read(reinterpret_cast<char*>(bytes.data()),bytes.size()))
+        throw Error("device-tree property is not one u32: "+name);
+    char extra=0;
+    if (input.read(&extra,1)) throw Error("device-tree property is not one u32: "+name);
+    std::uint32_t result=0;
+    for (const auto byte:bytes) result=(result<<8U)|byte;
+    return result;
+}
+
+struct HostOverlayScratch {
+    hfs::path directory;
+    HostOverlayScratch() {
+        char pattern[]="/tmp/fpgactl-host-XXXXXX";
+        const char* created=::mkdtemp(pattern);
+        if (!created) throw Error("cannot create overlay scratch directory");
+        directory=created;
+    }
+    ~HostOverlayScratch() {
+        std::error_code error;
+        hfs::remove(directory/"source.dts",error);
+        hfs::remove(directory/"overlay.dtbo",error);
+        hfs::remove(directory,error);
+    }
+};
+
+void configureHostProperty(const hfs::path& root,const HostControllerOptions& options) {
+    const auto& name=*options.property_name;
+    if (name.size()>128 || !std::regex_match(name,std::regex("[A-Za-z0-9_][A-Za-z0-9_,.+-]*")))
+        throw Error("invalid device-tree property name");
+    const std::set<std::string> structural={"reg","ranges","dma-ranges","interrupts","interrupt-parent",
+        "interrupt-map","compatible","status","phandle","linux,phandle","bus-range"};
+    if (structural.count(name)) throw Error("refusing to alter a structural device-tree property");
+    // Deterministic owner name includes both the canonical target and property.
+    std::uint64_t hash=14695981039346656037ULL;
+    const auto key=root.string()+char(0)+name;
+    for (const unsigned char byte:key) hash=(hash^byte)*1099511628211ULL;
+    std::ostringstream owner;
+    owner << "mrs_fpgactl_host_" << std::hex << hash;
+    const hfs::path config="/sys/kernel/config";
+    const auto folder=config/"device-tree/overlays"/owner.str();
+    if (options.clear_property) {
+        if (hfs::exists(folder) && !hfs::remove(folder)) throw Error("cannot remove owned overlay");
+        return;
+    }
+    if (!options.property_value) throw Error("missing u32 property value");
+    if (hostProperty(root,name)==options.property_value) return;
+    if (hfs::exists(folder)) throw Error("clear the existing owned property overlay before changing it");
+    struct statfs info{};
+    if (::statfs(config.c_str(),&info)!=0) throw Error("cannot inspect configfs mount");
+    constexpr long configfs_magic=0x62656570;
+    if (info.f_type!=configfs_magic) {
+        if (info.f_type!=SYSFS_MAGIC) throw Error("unexpected filesystem at /sys/kernel/config");
+        const auto mounted=runProcess({"mount","-t","configfs","configfs",config.string()});
+        if (mounted.exit_code!=0) throw Error("cannot mount configfs: "+mounted.output);
+    }
+    if (!hfs::is_directory(config/"device-tree/overlays")) throw Error("device-tree configfs is unavailable");
+    const hfs::path dt_base="/sys/firmware/devicetree/base";
+    const auto node=hfs::canonical(root/"of_node");
+    if (!hostDescendant(node,dt_base)) throw Error("unexpected device-tree target");
+    const auto target="/"+node.lexically_relative(dt_base).generic_string();
+    if (!std::regex_match(target,std::regex("/[A-Za-z0-9_,.@/+:-]*"))) throw Error("unsupported device-tree target path");
+    if (!commandExists("dtc")) throw Error("device-tree-compiler is required");
+    HostOverlayScratch scratch;
+    const auto source=scratch.directory/"source.dts",binary=scratch.directory/"overlay.dtbo";
+    {
+        std::ofstream output(source);
+        output << "/dts-v1/; /plugin/; / { fragment@0 { target-path = \"" << target
+               << "\"; __overlay__ { " << name << " = <" << *options.property_value << ">; }; }; };\n";
+        if (!output) throw Error("cannot write overlay source");
+    }
+    const auto compiled=runProcess({"dtc","-@","-I","dts","-O","dtb","-o",binary.string(),source.string()});
+    if (compiled.exit_code!=0) throw Error("overlay compilation failed: "+compiled.output);
+    const auto bytes=readBinary(binary);
+    hfs::create_directory(folder);
+    const int fd=::open((folder/"dtbo").c_str(),O_WRONLY|O_CLOEXEC);
+    if (fd<0) throw Error("cannot open overlay attribute");
+    const auto count=::write(fd,bytes.data(),bytes.size());
+    const int saved_errno=errno;
+    ::close(fd);
+    if (count!=static_cast<ssize_t>(bytes.size()) || readText(folder/"status","")!="applied" ||
+        hostProperty(root,name)!=options.property_value)
+        throw Error("overlay did not apply: "+std::string(std::strerror(saved_errno)));
+}
+
+bool printHostStatus(const hfs::path& root,const HostControllerOptions& options) {
+    const bool bound=hfs::exists(root/"driver");
+    bool usable=false,first=true;
+    std::cout << "{\"controller\":" << std::quoted(options.controller)
+              << ",\"bound\":" << (bound?"true":"false")
+              << ",\"max_link_speed\":" << hostProperty(root,"max-link-speed").value_or(0);
+    if (options.property_name) {
+        std::cout << ",\"property_u32\":{\"name\":" << std::quoted(*options.property_name) << ",\"value\":";
+        const auto value=hostProperty(root,*options.property_name);
+        if (value) std::cout << *value; else std::cout << "null";
+        std::cout << '}';
+    }
+    std::cout << ",\"endpoints\":[";
+    for (const auto& endpoint:hostFunctions(root)) {
+        if (!first) std::cout << ',';
+        first=false;
+        std::array<unsigned char,8> cfg{};
+        const int fd=::open((endpoint/"config").c_str(),O_RDONLY|O_CLOEXEC);
+        const auto count=fd>=0 ? ::pread(fd,cfg.data(),cfg.size(),0) : -1;
+        if (fd>=0) ::close(fd);
+        const unsigned int vendor=cfg[0]|(static_cast<unsigned int>(cfg[1])<<8U);
+        const unsigned int device=cfg[2]|(static_cast<unsigned int>(cfg[3])<<8U);
+        const unsigned int command=cfg[4]|(static_cast<unsigned int>(cfg[5])<<8U);
+        const bool responding=count==8 && vendor==options.vendor_id &&
+            (!options.device_id || device==*options.device_id);
+        const auto drv=resolvedName(endpoint/"driver").value_or("");
+        usable=usable || (bound && responding && (command&6U)==6U && drv==options.endpoint_driver);
+        std::cout << "{\"bdf\":" << std::quoted(endpoint.filename().string())
+                  << ",\"config_responding\":" << (responding?"true":"false")
+                  << ",\"command\":" << command << ",\"driver\":" << std::quoted(drv)
+                  << ",\"speed\":" << std::quoted(readText(endpoint/"current_link_speed",""))
+                  << ",\"width\":" << std::quoted(readText(endpoint/"current_link_width","")) << '}';
+    }
+    std::cout << "],\"usable\":" << (usable?"true":"false") << "}\n";
+    return usable;
+}
+} // namespace
+
+int runHostController(const std::string& action,const HostControllerOptions& options) {
+    validateHostName(options.controller);
+    validateHostName(options.host_driver);
+    validateHostName(options.endpoint_driver);
+    if (action!="status" && action!="bind" && action!="unbind" && action!="prepare") throw Error("invalid host action");
+    if (options.property_name && action!="prepare") throw Error("property operations require prepare");
+    const auto root=hfs::canonical(hfs::path("/sys/bus/platform/devices")/options.controller);
+    const auto driver=hfs::path("/sys/bus/platform/drivers")/options.host_driver;
+    if (!hostDescendant(root,"/sys/devices") || !hfs::is_directory(driver)) throw Error("controller or host driver is unavailable");
+    const bool bound=hfs::exists(root/"driver");
+    if (bound && hfs::canonical(root/"driver")!=driver) throw Error("controller is bound to another host driver");
+    if (action!="status") {
+        requireRoot();
+        validateHostFunctions(root,options);
+        if (options.property_name) {
+            if (bound) throw Error("detach the host before changing device-tree properties");
+            configureHostProperty(root,options);
+        }
+        if (action=="unbind" && bound) writeHostAttribute(driver/"unbind",options.controller);
+        if (action=="bind" && !bound) {
+            try { writeHostAttribute(driver/"bind",options.controller); }
+            catch (const Error& error) { std::cerr << error.what() << '\n'; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        }
+    }
+    const bool usable=printHostStatus(root,options);
+    return action=="bind" && !usable ? 2 : 0;
 }
 
 }  // namespace fpgactl
